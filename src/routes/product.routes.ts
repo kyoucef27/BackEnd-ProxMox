@@ -9,7 +9,7 @@ import {
   getProductsByCategory,
   searchProducts,
 } from '../controllers/product.controller';
-import { requireAuth } from '../middleware/auth';
+import { requireAdmin } from '../middleware/auth';
 import { requireApiKey } from '../middleware/apiKey';
 import { uploadImages } from '../middleware/upload';
 
@@ -25,9 +25,9 @@ router.get('/', getProducts);
 router.get('/:id', getProductById);
 
 // Protected mutation endpoints
-router.post('/', requireAuth, uploadImages.array('pictures', 10), createProduct);
-router.post('/upload', requireAuth, uploadImages.array('pictures', 10), createProduct);
-router.put('/:id', requireAuth, updateProduct);
-router.delete('/:id', requireAuth, deleteProduct);
+router.post('/', requireAdmin, uploadImages.array('pictures', 10), createProduct);
+router.post('/upload', requireAdmin, uploadImages.array('pictures', 10), createProduct);
+router.put('/:id', requireAdmin, uploadImages.array('pictures', 10), updateProduct);
+router.delete('/:id', requireAdmin, deleteProduct);
 
 export default router;

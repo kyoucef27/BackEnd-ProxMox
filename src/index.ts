@@ -6,7 +6,9 @@ import { env } from './config/env';
 import authRoutes from './routes/auth.routes';
 import productRoutes from './routes/product.routes';
 import orderRoutes from './routes/order.routes';
+import accountRoutes from './routes/account.routes';
 import { UPLOAD_DIR } from './middleware/upload';
+import { prisma } from './lib/prisma';
 
 const app = express();
 
@@ -15,26 +17,21 @@ const app = express();
 // ==========================================
 
 // CORS configuration supporting credentials from frontend
-const allowedOrigins = [
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
-  'http://localhost:5000',
-  'http://127.0.0.1:5000',
-];
+const allowedOrigins = env.CORS_ORIGIN.split(',').map((origin) => origin.trim());
 
 app.use(
   cors({
     origin: (origin, callback) => {
       // Allow requests with no origin (such as mobile apps or curl)
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (!origin || allowedOrigins.includes('*') || allowedOrigins.includes(origin)) {
         callback(null, true);
       } else {
-        callback(null, true); // Permissive in development
+        callback(new Error(`Origin '${origin}' is not allowed by CORS.`));
       }
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key', 'Cookie'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'x-api-key', 'Cookie'],
   })
 );
 
@@ -58,21 +55,24 @@ if (process.env.NODE_ENV !== 'test') {
 // Routes
 // ==========================================
 
-// Health check endpoint
-app.get('/api/health', (_req: Request, res: Response) => {
-  res.status(200).json({
-    status: 'healthy',
-    timestamp: new Date().toISOString(),
-    service: 'Velurian Standalone Backend Service',
-    environment: env.NODE_ENV,
-    port: env.PORT,
-  });
-});
+// Health checks are used by HAProxy to remove unhealthy backend nodes.
+const healthCheck = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({ status: 'healthy' });
+  } catch (error) {
+    console.error('[healthCheck] Database query failed:', error);
+    res.status(503).json({ status: 'unhealthy', message: 'Database unavailable.' });
+  }
+};
+app.get('/health', healthCheck);
+app.get('/api/health', healthCheck);
 
 // Mounted feature routers
 app.use('/api/auth', authRoutes);
 app.use('/api/products', productRoutes);
 app.use('/api/order', orderRoutes);
+app.use('/api/account', accountRoutes);
 
 // 404 Handler for undefined routes
 app.use((req: Request, res: Response) => {
@@ -96,17 +96,17 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 // Server Bootstrap
 // ==========================================
 
-const server = app.listen(env.PORT, () => {
+const server = app.listen(env.PORT, env.HOST, () => {
   console.log(`
   ══════════════════════════════════════════════════════════
   ✦ VELURIAN STANDALONE BACKEND RUNNING
   ══════════════════════════════════════════════════════════
-  ► Local URL:      http://localhost:${env.PORT}
-  ► Health Check:   http://localhost:${env.PORT}/api/health
-  ► Auth Router:    http://localhost:${env.PORT}/api/auth
-  ► Products API:   http://localhost:${env.PORT}/api/products
-  ► Orders API:     http://localhost:${env.PORT}/api/order
-  ► Static Uploads: http://localhost:${env.PORT}/uploads/
+  ► Bind Address:   ${env.HOST}:${env.PORT}
+  ► Health Check:   /health
+  ► Auth Router:    /api/auth
+  ► Products API:   /api/products
+  ► Orders API:     /api/order
+  ► Static Uploads: /uploads/
   ══════════════════════════════════════════════════════════
   `);
 });

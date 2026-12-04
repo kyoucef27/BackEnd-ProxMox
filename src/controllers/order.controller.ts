@@ -1,12 +1,20 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
+import { AuthenticatedRequest } from '../middleware/auth';
+
+function orderError(message: string, status: number): Error & { status: number } {
+  return Object.assign(new Error(message), { status });
+}
 
 /** GET /api/order — List and filter orders */
-export async function getOrders(req: Request, res: Response): Promise<void> {
+export async function getOrders(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const { status, startDate, endDate, customer } = req.query;
 
     const where: any = {};
+    if (req.user?.role !== 'admin') {
+      where.customer = { email: req.user?.sub };
+    }
 
     if (status && ['pending', 'delivered', 'returned'].includes(status as string)) {
       where.status = status;
@@ -18,7 +26,7 @@ export async function getOrders(req: Request, res: Response): Promise<void> {
       if (endDate) where.createdAt.lte = new Date(`${endDate}T23:59:59.999Z`);
     }
 
-    if (customer) {
+    if (customer && req.user?.role === 'admin') {
       const term = customer as string;
       where.customer = {
         OR: [
@@ -38,10 +46,38 @@ export async function getOrders(req: Request, res: Response): Promise<void> {
       orderBy: { createdAt: 'desc' },
     });
 
+    const productIds = [...new Set(orders.flatMap((order) =>
+      order.items.map((item) => Number(item.productId)).filter(Number.isSafeInteger)
+    ))];
+    const products = productIds.length
+      ? await prisma.product.findMany({
+          where: { id: { in: productIds } },
+          select: {
+            id: true,
+            name: true,
+            price: true,
+            category: true,
+            platform: true,
+            deliveryMethod: true,
+            pictures: true,
+            stock: true,
+            inStock: true,
+          },
+        })
+      : [];
+    const productsById = new Map(products.map((product) => [product.id, product]));
+    const ordersWithInventory = orders.map((order) => ({
+      ...order,
+      items: order.items.map((item) => ({
+        ...item,
+        product: productsById.get(Number(item.productId)) ?? null,
+      })),
+    }));
+
     res.status(200).json({
       success: true,
       count: orders.length,
-      orders,
+      orders: ordersWithInventory,
     });
   } catch (error: any) {
     res.status(500).json({
@@ -53,9 +89,11 @@ export async function getOrders(req: Request, res: Response): Promise<void> {
 
 /** POST /api/order — Create order */
 export async function createOrder(req: Request, res: Response): Promise<void> {
+  const body = req.body;
+  const orderData = body.order || body;
+  const idempotencyKey = req.get('Idempotency-Key') || orderData.idempotencyKey;
+
   try {
-    const body = req.body;
-    const orderData = body.order || body;
     const { items, total, customer } = orderData;
 
     if (!items || !Array.isArray(items) || items.length === 0) {
@@ -90,53 +128,133 @@ export async function createOrder(req: Request, res: Response): Promise<void> {
         });
         return;
       }
-      if (!item.quantity || item.quantity < 1) {
+      if (!Number.isSafeInteger(Number(item.quantity)) || Number(item.quantity) < 1) {
         res.status(400).json({
           success: false,
-          message: 'Each item quantity must be at least 1.',
+          message: 'Each item quantity must be a positive integer.',
+        });
+        return;
+      }
+      const productId = Number(String(item.productId).trim());
+      if (!Number.isSafeInteger(productId) || productId <= 0) {
+        res.status(400).json({
+          success: false,
+          message: 'Each item must specify a valid numeric productId.',
         });
         return;
       }
     }
 
-    const order = await prisma.order.create({
-      data: {
-        total,
-        status: 'pending',
-        customer: {
-          create: {
-            name: customer.name || 'Guest Client',
-            email: customer.email || null,
-            address: customer.address || null,
-            city: customer.city || null,
-            phone: customer.phone || null,
+    if (idempotencyKey !== undefined && (typeof idempotencyKey !== 'string' || !idempotencyKey.trim())) {
+      res.status(400).json({ success: false, message: 'Idempotency key must be a non-empty string.' });
+      return;
+    }
+
+    const normalizedItems = items.map((item: any) => ({
+      productId: Number(String(item.productId).trim()),
+      quantity: Number(item.quantity),
+    }));
+
+    const result = await prisma.$transaction(async (transaction) => {
+      if (idempotencyKey) {
+        const existingOrder = await transaction.order.findUnique({
+          where: { idempotencyKey },
+          include: { items: true, customer: true, statusHistory: true },
+        });
+        if (existingOrder) return { order: existingOrder, replayed: true };
+      }
+
+      for (const item of normalizedItems) {
+        const product = await transaction.product.findUnique({
+          where: { id: item.productId },
+          select: { id: true, stock: true },
+        });
+        if (!product) {
+          throw orderError(`Product ${item.productId} was not found.`, 404);
+        }
+        if (product.stock < item.quantity) {
+          throw orderError(`Insufficient stock for product ${item.productId}.`, 409);
+        }
+
+        const updatedCount = await transaction.$executeRaw`
+          UPDATE "Product"
+          SET "stock" = "stock" - ${item.quantity},
+              "sold" = "sold" + ${item.quantity},
+              "inStock" = ("stock" - ${item.quantity}) > 0,
+              "updatedAt" = CURRENT_TIMESTAMP
+          WHERE "id" = ${item.productId} AND "stock" >= ${item.quantity}
+        `;
+        if (updatedCount !== 1) {
+          throw orderError(`Insufficient stock for product ${item.productId}.`, 409);
+        }
+      }
+
+      const customerEmail = typeof customer.email === 'string' ? customer.email.trim().toLowerCase() : '';
+      const existingCustomer = customerEmail
+        ? await transaction.customer.findFirst({ where: { email: customerEmail }, orderBy: { id: 'asc' } })
+        : null;
+      const orderCustomer = existingCustomer
+        ? {
+            connect: { id: existingCustomer.id },
+          }
+        : {
+            create: {
+              name: customer.name || 'Guest Client',
+              email: customerEmail || null,
+              address: customer.address || null,
+              city: customer.city || null,
+              phone: customer.phone || null,
+            },
+          };
+
+      const order = await transaction.order.create({
+        data: {
+          total,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          status: 'pending',
+          customer: orderCustomer,
+          items: {
+            create: normalizedItems.map((item: { productId: number; quantity: number }) => ({
+              productId: String(item.productId),
+              quantity: item.quantity,
+            })),
+          },
+          statusHistory: {
+            create: [{ status: 'pending', note: 'Order registered via checkout' }],
           },
         },
-        items: {
-          create: items.map((i: any) => ({
-            productId: String(i.productId),
-            quantity: Number(i.quantity),
-          })),
+        include: {
+          items: true,
+          customer: true,
+          statusHistory: true,
         },
-        statusHistory: {
-          create: [{ status: 'pending', note: 'Order registered via checkout' }],
-        },
-      },
-      include: {
-        items: true,
-        customer: true,
-        statusHistory: true,
-      },
+      });
+
+      return { order, replayed: false };
     });
 
-    res.status(201).json({
+    res.status(result.replayed ? 200 : 201).json({
       success: true,
-      message: 'Order created successfully.',
-      order,
+      message: result.replayed ? 'Order already processed.' : 'Order created successfully.',
+      order: result.order,
     });
   } catch (error: any) {
     console.error('[createOrder]', error);
-    res.status(500).json({
+    if (error.code === 'P2002' && idempotencyKey) {
+      const existingOrder = await prisma.order.findUnique({
+        where: { idempotencyKey },
+        include: { items: true, customer: true, statusHistory: true },
+      });
+      if (existingOrder) {
+        res.status(200).json({
+          success: true,
+          message: 'Order already processed.',
+          order: existingOrder,
+        });
+        return;
+      }
+    }
+    res.status(error.status || 500).json({
       success: false,
       message: error.message || 'Failed to create order record.',
     });
@@ -256,9 +374,13 @@ export async function getOrdersByDateRange(req: Request, res: Response): Promise
 }
 
 /** GET /api/order/customer/:email */
-export async function getOrdersByCustomerEmail(req: Request, res: Response): Promise<void> {
+export async function getOrdersByCustomerEmail(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const email = decodeURIComponent(req.params.email);
+    if (req.user?.role !== 'admin' && email.toLowerCase() !== req.user?.sub.toLowerCase()) {
+      res.status(403).json({ success: false, message: 'You may only view your own orders.' });
+      return;
+    }
 
     const orders = await prisma.order.findMany({
       where: { customer: { email } },
@@ -277,7 +399,7 @@ export async function getOrdersByCustomerEmail(req: Request, res: Response): Pro
 }
 
 /** GET /api/order/:id */
-export async function getOrderById(req: Request, res: Response): Promise<void> {
+export async function getOrderById(req: AuthenticatedRequest, res: Response): Promise<void> {
   try {
     const id = Number(req.params.id);
     if (isNaN(id)) {
@@ -292,6 +414,10 @@ export async function getOrderById(req: Request, res: Response): Promise<void> {
 
     if (!order) {
       res.status(404).json({ success: false, message: 'Order record not found.' });
+      return;
+    }
+    if (req.user?.role !== 'admin' && order.customer.email?.toLowerCase() !== req.user?.sub.toLowerCase()) {
+      res.status(403).json({ success: false, message: 'You may only view your own orders.' });
       return;
     }
 
