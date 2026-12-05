@@ -2,6 +2,23 @@ import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma';
 import fs from 'fs/promises';
 import path from 'path';
+import { UPLOAD_DIR } from '../middleware/upload';
+import { Prisma } from '@prisma/client';
+
+const categories = ['Streaming', 'Gaming', 'Software', 'Other'];
+const productTypes = ['account', 'subscription', 'license', 'gift-card'];
+const durations = ['1-month', '3-months', '6-months', '1-year', 'lifetime', 'N/A'];
+const deliveryMethods = ['email', 'instant', 'manual'];
+
+function uploadedFiles(req: Request): Express.Multer.File[] {
+  return Array.isArray(req.files) ? req.files : [];
+}
+
+async function removeUploadedFiles(files: Express.Multer.File[]): Promise<void> {
+  await Promise.all(files.map((file) => fs.unlink(file.path).catch((error) => {
+    console.error(`[product.upload.cleanup] Failed to remove ${file.path}:`, error);
+  })));
+}
 
 /** GET /api/products */
 export async function getProducts(_req: Request, res: Response): Promise<void> {
@@ -79,13 +96,21 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
       inStock,
     } = req.body;
 
-    const files = req.files as Express.Multer.File[] | undefined;
+    const files = uploadedFiles(req);
+    const numericPrice = Number(price);
+    const stockQuantity = req.body.stock === undefined ? 20 : Number(req.body.stock);
 
-    if (!name || !price || !desc || !fullDesc || !category || !productType || !platform) {
+    if (!name?.trim() || !Number.isFinite(numericPrice) || numericPrice <= 0 ||
+      !desc?.trim() || !fullDesc?.trim() || !category || !productType || !platform?.trim()) {
       res.status(400).json({
         success: false,
-        message: 'Missing required product attributes.',
+        message: 'Provide a name, positive price, descriptions, category, product type, and platform.',
       });
+      return;
+    }
+
+    if (!Number.isSafeInteger(stockQuantity) || stockQuantity < 0) {
+      res.status(400).json({ success: false, message: 'Stock must be a non-negative whole number.' });
       return;
     }
 
@@ -97,12 +122,12 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
       return;
     }
 
-    if (!['Streaming', 'Gaming', 'Software', 'Other'].includes(category)) {
+    if (!categories.includes(category)) {
       res.status(400).json({ success: false, message: 'Invalid category classification.' });
       return;
     }
 
-    if (!['account', 'subscription', 'license', 'gift-card'].includes(productType)) {
+    if (!productTypes.includes(productType)) {
       res.status(400).json({ success: false, message: 'Invalid product type specification.' });
       return;
     }
@@ -111,24 +136,37 @@ export async function createProduct(req: Request, res: Response): Promise<void> 
     const pictureUrls = files.map((file) => `/uploads/${file.filename}`);
     const isAvailable = inStock === 'on' || inStock === 'true' || inStock === true;
 
-    const product = await prisma.product.create({
-      data: {
-        name,
-        price: Number(price),
-        desc,
-        fullDesc,
-        category,
-        productType,
-        platform,
-        subscriptionDuration,
-        deliveryMethod,
-        inStock: isAvailable,
-        pictures: pictureUrls,
-        views: 0,
-        stars: 0,
-        sold: 0,
-      },
-    });
+    if (!durations.includes(subscriptionDuration) || !deliveryMethods.includes(deliveryMethod)) {
+      res.status(400).json({ success: false, message: 'Invalid subscription duration or delivery method.' });
+      await removeUploadedFiles(files);
+      return;
+    }
+
+    let product;
+    try {
+      product = await prisma.product.create({
+        data: {
+          name: name.trim(),
+          price: numericPrice,
+          desc: desc.trim(),
+          fullDesc: fullDesc.trim(),
+          category,
+          productType,
+          platform: platform.trim(),
+          subscriptionDuration,
+          deliveryMethod,
+          stock: stockQuantity,
+          inStock: stockQuantity > 0 && isAvailable,
+          pictures: pictureUrls,
+          views: 0,
+          stars: 0,
+          sold: 0,
+        },
+      });
+    } catch (error) {
+      await removeUploadedFiles(files);
+      throw error;
+    }
 
     res.status(201).json({
       success: true,
@@ -160,24 +198,109 @@ export async function updateProduct(req: Request, res: Response): Promise<void> 
     }
 
     const body = req.body;
-    const data: any = {};
+    const files = uploadedFiles(req);
+    const data: Prisma.ProductUncheckedUpdateInput = {};
 
-    if (typeof body.name === 'string') data.name = body.name;
-    if (body.price !== undefined) data.price = Number(body.price);
-    if (typeof body.desc === 'string') data.desc = body.desc;
-    if (typeof body.fullDesc === 'string') data.fullDesc = body.fullDesc;
-    if (typeof body.category === 'string') data.category = body.category;
-    if (typeof body.productType === 'string') data.productType = body.productType;
-    if (typeof body.platform === 'string') data.platform = body.platform;
-    if (typeof body.subscriptionDuration === 'string') data.subscriptionDuration = body.subscriptionDuration;
-    if (typeof body.deliveryMethod === 'string') data.deliveryMethod = body.deliveryMethod;
-    if (typeof body.inStock === 'boolean') data.inStock = body.inStock;
-    if (body.inStock === 'true' || body.inStock === 'false') data.inStock = body.inStock === 'true';
+    if (body.name !== undefined) {
+      if (typeof body.name !== 'string' || !body.name.trim()) {
+        res.status(400).json({ success: false, message: 'Product name is required.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.name = body.name.trim();
+    }
+    if (body.price !== undefined) {
+      const price = Number(body.price);
+      if (!Number.isFinite(price) || price <= 0) {
+        res.status(400).json({ success: false, message: 'Price must be a positive number.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.price = price;
+    }
+    if (body.stock !== undefined) {
+      const stock = Number(body.stock);
+      if (!Number.isSafeInteger(stock) || stock < 0) {
+        res.status(400).json({ success: false, message: 'Stock must be a non-negative whole number.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.stock = stock;
+      data.inStock = stock > 0;
+    }
 
-    const updated = await prisma.product.update({
-      where: { id },
-      data,
-    });
+    for (const [field, value] of [
+      ['desc', body.desc],
+      ['fullDesc', body.fullDesc],
+      ['platform', body.platform],
+    ] as const) {
+      if (value !== undefined) {
+        if (typeof value !== 'string' || !value.trim()) {
+          res.status(400).json({ success: false, message: `${field} cannot be empty.` });
+          await removeUploadedFiles(files);
+          return;
+        }
+        data[field] = value.trim();
+      }
+    }
+    if (body.category !== undefined) {
+      if (!categories.includes(body.category)) {
+        res.status(400).json({ success: false, message: 'Invalid category classification.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.category = body.category;
+    }
+    if (body.productType !== undefined) {
+      if (!productTypes.includes(body.productType)) {
+        res.status(400).json({ success: false, message: 'Invalid product type specification.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.productType = body.productType;
+    }
+    if (body.subscriptionDuration !== undefined) {
+      if (!durations.includes(body.subscriptionDuration)) {
+        res.status(400).json({ success: false, message: 'Invalid subscription duration.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.subscriptionDuration = body.subscriptionDuration;
+    }
+    if (body.deliveryMethod !== undefined) {
+      if (!deliveryMethods.includes(body.deliveryMethod)) {
+        res.status(400).json({ success: false, message: 'Invalid delivery method.' });
+        await removeUploadedFiles(files);
+        return;
+      }
+      data.deliveryMethod = body.deliveryMethod;
+    }
+    if (body.inStock !== undefined && body.stock === undefined) {
+      const requestedAvailability = body.inStock === true || body.inStock === 'true' || body.inStock === 'on';
+      data.inStock = requestedAvailability && existing.stock > 0;
+    }
+    if (files.length) data.pictures = files.map((file) => `/uploads/${file.filename}`);
+
+    if (!Object.keys(data).length) {
+      res.status(400).json({ success: false, message: 'No product changes were provided.' });
+      return;
+    }
+
+    let updated;
+    try {
+      updated = await prisma.product.update({ where: { id }, data });
+    } catch (error) {
+      await removeUploadedFiles(files);
+      throw error;
+    }
+    if (files.length && existing.pictures.length) {
+      const replacedFiles = existing.pictures
+        .filter((url) => url.startsWith('/uploads/'))
+        .map((url) => path.join(UPLOAD_DIR, path.basename(url)));
+      await Promise.all(replacedFiles.map((filePath) => fs.unlink(filePath).catch((error) => {
+        console.error(`[product.update.cleanup] Failed to remove ${filePath}:`, error);
+      })));
+    }
 
     res.status(200).json({
       success: true,
@@ -210,7 +333,7 @@ export async function deleteProduct(req: Request, res: Response): Promise<void> 
         product.pictures.map(async (url) => {
           // url format: /uploads/filename.jpg
           const cleanPath = url.startsWith('/') ? url.slice(1) : url;
-          const absolutePath = path.join(process.cwd(), 'public', cleanPath);
+          const absolutePath = path.join(UPLOAD_DIR, path.basename(cleanPath));
           try {
             await fs.unlink(absolutePath);
           } catch {

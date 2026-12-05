@@ -4,7 +4,8 @@ import fs from 'fs';
 import { randomUUID } from 'crypto';
 
 // Upload directory path
-export const UPLOAD_DIR = path.join(process.cwd(), 'public', 'uploads');
+export const UPLOAD_DIR =
+  process.env.UPLOAD_DIR || path.join(process.cwd(), 'public', 'uploads');
 
 // Ensure upload directory exists
 if (!fs.existsSync(UPLOAD_DIR)) {

@@ -8,7 +8,7 @@ import {
   getOrderById,
   updateOrderStatus,
 } from '../controllers/order.controller';
-import { requireAuth } from '../middleware/auth';
+import { requireAdmin, requireAuth } from '../middleware/auth';
 
 const router = Router();
 
@@ -16,13 +16,13 @@ const router = Router();
 router.post('/', createOrder);
 
 // Analytics and reporting (specific routes before /:id)
-router.get('/analytics', requireAuth, getOrderAnalytics);
-router.get('/date-range', requireAuth, getOrdersByDateRange);
+router.get('/analytics', requireAdmin, getOrderAnalytics);
+router.get('/date-range', requireAdmin, getOrdersByDateRange);
 router.get('/customer/:email', requireAuth, getOrdersByCustomerEmail);
 
 // Order status updates (support both /status/:id and /:id/status for flexibility)
-router.put('/status/:id', requireAuth, updateOrderStatus);
-router.put('/:id/status', requireAuth, updateOrderStatus);
+router.put('/status/:id', requireAdmin, updateOrderStatus);
+router.put('/:id/status', requireAdmin, updateOrderStatus);
 
 // Main order query and details
 router.get('/', requireAuth, getOrders);
